@@ -8,6 +8,9 @@
 - 为什么要保持模块化，方便后续给上游 `nanoclaw` 提 PR
 
 英文版见 `docs/DINGTALK.md`。
+关于 2026-03-13 的修复（风控拦截可见性 + SiliconFlow 兼容）详见：
+- `docs/DINGTALK_SILICONFLOW_CHANGES.md`
+- `docs/DINGTALK_SILICONFLOW_CHANGES_zh.md`
 
 ---
 

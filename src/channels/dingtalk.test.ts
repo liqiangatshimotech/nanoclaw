@@ -130,7 +130,9 @@ describe('DingTalkChannel', () => {
     fetchMock.mockResolvedValue({
       ok: true,
       status: 200,
-      json: vi.fn().mockResolvedValue({}),
+      text: vi.fn().mockResolvedValue(
+        JSON.stringify({ errcode: 0, errmsg: 'ok' }),
+      ),
     });
   });
 
@@ -394,12 +396,14 @@ describe('DingTalkChannel', () => {
         .mockResolvedValueOnce({
           ok: false,
           status: 400,
-          json: vi.fn().mockResolvedValue({}),
+          text: vi.fn().mockResolvedValue('bad request'),
         })
         .mockResolvedValueOnce({
           ok: true,
           status: 200,
-          json: vi.fn().mockResolvedValue({}),
+          text: vi.fn().mockResolvedValue(
+            JSON.stringify({ errcode: 0, errmsg: 'ok' }),
+          ),
         });
 
       await channel.sendMessage(
@@ -432,6 +436,71 @@ describe('DingTalkChannel', () => {
             },
           }),
         }),
+      );
+    });
+
+    it('sends a blocked-content notice when DingTalk rejects content (430104)', async () => {
+      const channel = new DingTalkChannel(
+        'client-id',
+        'client-secret',
+        createTestOpts(),
+      );
+      await channel.connect();
+
+      await triggerRobotMessage(createRobotPayload());
+      fetchMock.mockReset();
+      fetchMock
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          text: vi
+            .fn()
+            .mockResolvedValue(
+              JSON.stringify({
+                errcode: 430104,
+                errmsg: 'the message contains inappropriate content',
+              }),
+            ),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          text: vi
+            .fn()
+            .mockResolvedValue(
+              JSON.stringify({
+                errcode: 430104,
+                errmsg: 'the message contains inappropriate content',
+              }),
+            ),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          text: vi.fn().mockResolvedValue(
+            JSON.stringify({ errcode: 0, errmsg: 'ok' }),
+          ),
+        });
+
+      await channel.sendMessage(
+        'ding:cid-group',
+        'sensitive content from model',
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        3,
+        'https://example.com/session',
+        expect.objectContaining({
+          body: expect.stringContaining('错误码 430104'),
+        }),
+      );
+      expect(loggerRef.logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          jid: 'ding:cid-group',
+          errcode: 430104,
+        }),
+        'Sent DingTalk content-block notice',
       );
     });
 

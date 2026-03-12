@@ -39,6 +39,79 @@ function buildUpstreamPath(
   return `${basePath}${normalizedRequestPath}${query ? `?${query}` : ''}`;
 }
 
+function normalizeThinkingPayload(
+  requestUrl: string | undefined,
+  contentType: string | number | string[] | undefined,
+  body: Buffer,
+): { body: Buffer; changed: boolean } {
+  const [requestPath = '/'] = (requestUrl || '/').split('?', 2);
+  if (!requestPath.endsWith('/messages')) {
+    return { body, changed: false };
+  }
+
+  const contentTypeValue = Array.isArray(contentType)
+    ? contentType.join(';')
+    : String(contentType || '');
+  if (!contentTypeValue.toLowerCase().includes('application/json')) {
+    return { body, changed: false };
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body.toString('utf-8'));
+  } catch {
+    return { body, changed: false };
+  }
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { body, changed: false };
+  }
+
+  const data = payload as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(data, 'thinking')) {
+    return { body, changed: false };
+  }
+
+  const thinking = data.thinking;
+  let normalizedThinking: Record<string, unknown>;
+
+  if (typeof thinking === 'boolean') {
+    normalizedThinking = { type: thinking ? 'enabled' : 'disabled' };
+  } else if (typeof thinking === 'string') {
+    const t = thinking.toLowerCase();
+    normalizedThinking = { type: t === 'enabled' ? 'enabled' : 'disabled' };
+  } else if (
+    thinking &&
+    typeof thinking === 'object' &&
+    !Array.isArray(thinking)
+  ) {
+    const t = { ...(thinking as Record<string, unknown>) };
+    const currentType =
+      typeof t.type === 'string' ? String(t.type).toLowerCase() : '';
+
+    if (currentType === 'enabled' || currentType === 'disabled') {
+      return { body, changed: false };
+    }
+
+    const shouldEnable =
+      t.enabled === true ||
+      typeof t.budget_tokens === 'number' ||
+      typeof t.max_tokens === 'number';
+
+    t.type = shouldEnable ? 'enabled' : 'disabled';
+    delete t.enabled;
+    normalizedThinking = t;
+  } else {
+    normalizedThinking = { type: 'disabled' };
+  }
+
+  data.thinking = normalizedThinking;
+  return {
+    body: Buffer.from(JSON.stringify(data)),
+    changed: true,
+  };
+}
+
 export function startCredentialProxy(
   port: number,
   host = '127.0.0.1',
@@ -69,12 +142,12 @@ export function startCredentialProxy(
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
-        const body = Buffer.concat(chunks);
+        const rawBody = Buffer.concat(chunks);
         const headers: Record<string, string | number | string[] | undefined> =
           {
             ...(req.headers as Record<string, string>),
             host: upstreamUrl.host,
-            'content-length': body.length,
+            'content-length': rawBody.length,
           };
 
         // Strip hop-by-hop headers that must not be forwarded by proxies
@@ -98,6 +171,17 @@ export function startCredentialProxy(
             }
           }
         }
+
+        const normalized = normalizeThinkingPayload(
+          req.url,
+          headers['content-type'],
+          rawBody,
+        );
+        const body = normalized.body;
+        if (normalized.changed) {
+          logger.debug({ url: req.url }, 'Normalized thinking payload');
+        }
+        headers['content-length'] = body.length;
 
         const upstream = makeRequest(
           {

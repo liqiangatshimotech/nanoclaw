@@ -9,6 +9,9 @@ This document covers:
 - what is intentionally modular for an eventual upstream PR
 
 For Chinese documentation, see `docs/DINGTALK_zh.md`.
+For the 2026-03-13 fixes (content block visibility + SiliconFlow support), see:
+- `docs/DINGTALK_SILICONFLOW_CHANGES.md`
+- `docs/DINGTALK_SILICONFLOW_CHANGES_zh.md`
 
 ---
 

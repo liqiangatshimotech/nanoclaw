@@ -52,6 +52,30 @@ interface SessionWebhookCacheEntry {
   expiresAt: number;
 }
 
+interface DingTalkWebhookResponse {
+  errcode?: number;
+  errmsg?: string;
+  [key: string]: unknown;
+}
+
+interface DingTalkSendResult {
+  ok: boolean;
+  status: number;
+  errcode?: number;
+  errmsg?: string;
+  rawBody?: string;
+}
+
+interface DingTalkSendErrorDetails {
+  status: number;
+  errcode?: number;
+  errmsg?: string;
+}
+
+interface DingTalkSendError extends Error {
+  details?: DingTalkSendErrorDetails;
+}
+
 export interface DingTalkChannelOpts {
   onMessage: OnInboundMessage;
   onChatMetadata: OnChatMetadata;
@@ -122,6 +146,10 @@ export class DingTalkChannel implements Channel {
       logger.info({ jid, length: text.length }, 'DingTalk message sent');
     } catch (err) {
       logger.error({ jid, err }, 'Failed to send DingTalk message');
+      const details = this.extractSendErrorDetails(err);
+      if (details?.errcode === 430104) {
+        await this.sendContentBlockedNotice(entry.webhook, jid, details);
+      }
     }
   }
 
@@ -350,25 +378,23 @@ export class DingTalkChannel implements Channel {
     const chunks = this.chunkText(normalized);
 
     for (const chunk of chunks) {
-      const response = await fetch(webhook, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-acs-dingtalk-access-token': accessToken,
+      const result = await this.sendWebhookChunk(webhook, accessToken, {
+        msgtype: 'markdown',
+        markdown: {
+          title: this.deriveMarkdownTitle(chunk),
+          text: chunk,
         },
-        body: JSON.stringify({
-          msgtype: 'markdown',
-          markdown: {
-            title: this.deriveMarkdownTitle(chunk),
-            text: chunk,
-          },
-        }),
       });
 
-      if (!response.ok) {
+      if (!result.ok) {
         logger.warn(
-          { status: response.status },
-          'DingTalk markdown send failed; falling back to text',
+          {
+            status: result.status,
+            errcode: result.errcode,
+            errmsg: result.errmsg,
+            rawBody: result.rawBody?.slice(0, 300),
+          },
+          'DingTalk markdown send rejected; falling back to text',
         );
         await this.postTextChunk(
           webhook,
@@ -384,20 +410,118 @@ export class DingTalkChannel implements Channel {
     accessToken: string,
     text: string,
   ): Promise<void> {
+    const result = await this.sendWebhookChunk(webhook, accessToken, {
+      msgtype: 'text',
+      text: { content: text },
+    });
+
+    if (!result.ok) {
+      const error = new Error(
+        `DingTalk webhook rejected: status=${result.status}, errcode=${
+          result.errcode ?? 'unknown'
+        }, errmsg=${result.errmsg || 'unknown'}`,
+      ) as DingTalkSendError;
+      error.details = {
+        status: result.status,
+        errcode: result.errcode,
+        errmsg: result.errmsg,
+      };
+      throw error;
+    }
+  }
+
+  private extractSendErrorDetails(err: unknown): DingTalkSendErrorDetails | null {
+    if (!err || typeof err !== 'object') return null;
+    const details = (err as DingTalkSendError).details;
+    if (!details || typeof details !== 'object') return null;
+    return details;
+  }
+
+  private async sendContentBlockedNotice(
+    webhook: string,
+    jid: string,
+    details: DingTalkSendErrorDetails,
+  ): Promise<void> {
+    const code = details.errcode ?? 'unknown';
+    const reason = (details.errmsg || 'content check failed')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const notice = `提示：上一条回复未能送达，钉钉内容审核未通过（错误码 ${code}）。原因：${reason}。请回复“简版”让我重试。`;
+
+    try {
+      await this.postText(webhook, notice);
+      logger.warn(
+        { jid, errcode: details.errcode, errmsg: details.errmsg },
+        'Sent DingTalk content-block notice',
+      );
+    } catch (notifyErr) {
+      logger.error(
+        { jid, err: notifyErr },
+        'Failed to send DingTalk content-block notice',
+      );
+    }
+  }
+
+  private async sendWebhookChunk(
+    webhook: string,
+    accessToken: string,
+    payload: Record<string, unknown>,
+  ): Promise<DingTalkSendResult> {
     const response = await fetch(webhook, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         'x-acs-dingtalk-access-token': accessToken,
       },
-      body: JSON.stringify({
-        msgtype: 'text',
-        text: { content: text },
-      }),
+      body: JSON.stringify(payload),
     });
+    return this.parseWebhookResponse(response);
+  }
+
+  private async parseWebhookResponse(
+    response: Response,
+  ): Promise<DingTalkSendResult> {
+    let rawBody = '';
+    try {
+      rawBody = await response.text();
+    } catch {
+      // ignore body parse errors and fall back to status code checks
+    }
 
     if (!response.ok) {
-      throw new Error(`DingTalk webhook returned ${response.status}`);
+      return { ok: false, status: response.status, rawBody };
+    }
+
+    if (!rawBody) {
+      return { ok: true, status: response.status };
+    }
+
+    try {
+      const parsed = JSON.parse(rawBody) as DingTalkWebhookResponse;
+      const errcode =
+        typeof parsed.errcode === 'number' ? parsed.errcode : undefined;
+      const errmsg = typeof parsed.errmsg === 'string' ? parsed.errmsg : '';
+
+      if (errcode !== undefined && errcode !== 0) {
+        return {
+          ok: false,
+          status: response.status,
+          errcode,
+          errmsg,
+          rawBody,
+        };
+      }
+
+      return {
+        ok: true,
+        status: response.status,
+        errcode,
+        errmsg,
+        rawBody,
+      };
+    } catch {
+      // Some gateways return non-JSON success payloads; treat as success.
+      return { ok: true, status: response.status, rawBody };
     }
   }
 

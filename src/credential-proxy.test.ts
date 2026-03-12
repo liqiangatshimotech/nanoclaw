@@ -53,14 +53,21 @@ describe('credential-proxy', () => {
   let proxyPort: number;
   let upstreamPort: number;
   let lastUpstreamHeaders: http.IncomingHttpHeaders;
+  let lastUpstreamBody = '';
 
   beforeEach(async () => {
     lastUpstreamHeaders = {};
+    lastUpstreamBody = '';
 
     upstreamServer = http.createServer((req, res) => {
       lastUpstreamHeaders = { ...req.headers };
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        lastUpstreamBody = Buffer.concat(chunks).toString();
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
     });
     await new Promise<void>((resolve) =>
       upstreamServer.listen(0, '127.0.0.1', resolve),
@@ -233,5 +240,56 @@ describe('credential-proxy', () => {
     expect(buildUpstreamPath(upstreamUrl, 'v1/messages')).toBe(
       '/apps/anthropic/v1/messages',
     );
+  });
+
+  it('normalizes thinking payload to include type=enabled when missing', async () => {
+    proxyPort = await startProxy({ ANTHROPIC_API_KEY: 'sk-ant-real-key' });
+
+    await makeRequest(
+      proxyPort,
+      {
+        method: 'POST',
+        path: '/v1/messages',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': 'placeholder',
+        },
+      },
+      JSON.stringify({
+        model: 'Pro/zai-org/GLM-5',
+        max_tokens: 32,
+        thinking: { budget_tokens: 16 },
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+    );
+
+    const upstreamPayload = JSON.parse(lastUpstreamBody);
+    expect(upstreamPayload.thinking.type).toBe('enabled');
+    expect(upstreamPayload.thinking.budget_tokens).toBe(16);
+  });
+
+  it('normalizes boolean thinking=true into Anthropic-compatible object', async () => {
+    proxyPort = await startProxy({ ANTHROPIC_API_KEY: 'sk-ant-real-key' });
+
+    await makeRequest(
+      proxyPort,
+      {
+        method: 'POST',
+        path: '/v1/messages',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': 'placeholder',
+        },
+      },
+      JSON.stringify({
+        model: 'Pro/zai-org/GLM-5',
+        max_tokens: 32,
+        thinking: true,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+    );
+
+    const upstreamPayload = JSON.parse(lastUpstreamBody);
+    expect(upstreamPayload.thinking).toEqual({ type: 'enabled' });
   });
 });
